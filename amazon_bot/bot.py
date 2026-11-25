@@ -459,6 +459,61 @@ def try_buy(page: Page, p: dict, domain: str, live: bool) -> str:
     return "bought"
 
 
+RECYCLE_EVERY = 50   # rondas entre cambios de pestaña
+
+
+class BrowserSession:
+    """Navegador con sesión persistente que se recupera si la pestaña o Chromium se caen."""
+    def __init__(self, pw, headless: bool, locale: str):
+        self.pw, self.headless, self.locale = pw, headless, locale
+        self.crashed = False
+        self._launch()
+
+    def _launch(self):
+        self.ctx = self.pw.chromium.launch_persistent_context(
+            str(PROFILE_DIR), headless=self.headless, locale=self.locale,
+            viewport={"width": 1280, "height": 900})
+        self._set_page(self.ctx.pages[0] if self.ctx.pages else self.ctx.new_page())
+
+    def _set_page(self, page: Page):
+        self.page = page
+        self.crashed = False
+        page.on("crash", lambda _: setattr(self, "crashed", True))
+
+    def is_broken(self, err: Exception) -> bool:
+        msg = str(err).lower()
+        return (self.crashed or self.page.is_closed()
+                or any(k in msg for k in ("crash", "target closed", "has been closed",
+                                          "browser has been closed", "connection closed")))
+
+    def recover(self):
+        """Pestaña nueva con la misma sesión; si el navegador entero se cayó, lo vuelve a abrir."""
+        try:
+            new = self.ctx.new_page()
+        except PWError:
+            try:
+                self.ctx.close()
+            except PWError:
+                pass
+            time.sleep(2)
+            self._launch()
+            return
+        old = self.page
+        self._set_page(new)
+        try:
+            old.close()
+        except PWError:
+            pass
+
+    recycle = recover   # cambio preventivo de pestaña: mismo procedimiento
+
+    def close(self):
+        try:
+            self.ctx.close()
+        except PWError:
+            pass
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--config", default=str(HERE / "products.json"))
@@ -487,29 +542,37 @@ def main():
         print("Modo simulación: no se comprará nada (usa --live).")
 
     with sync_playwright() as pw:
-        ctx = pw.chromium.launch_persistent_context(
-            str(PROFILE_DIR), headless=args.headless, locale=locale,
-            viewport={"width": 1280, "height": 900})
-        page = ctx.pages[0] if ctx.pages else ctx.new_page()
-        ensure_login(page, domain)
+        br = BrowserSession(pw, args.headless, locale)
+        ensure_login(br.page, domain)
 
+        def attempt(p):
+            """Intenta la compra; si la pestaña o el navegador se cayó, lo reabre y reintenta una vez."""
+            for intento in (1, 2):
+                try:
+                    return try_buy(br.page, p, domain, args.live)
+                except (PWError, PWTimeout) as e:
+                    msg = str(e).splitlines()[0][:100]
+                    if intento == 1 and br.is_broken(e):
+                        print(f"  El navegador falló ({msg}); abro una pestaña nueva y reintento.")
+                        br.recover()
+                        continue
+                    return f"skip:error inesperado ({msg})"
+
+        rounds = 0
         while True:
             pending = [p for p in products if product_key(p) not in state]
             if not pending:
                 print("Todo comprado.")
                 break
+            rounds += 1
+            if rounds % RECYCLE_EVERY == 0:
+                br.recycle()       # pestaña nueva de vez en cuando para no acumular memoria
             for p in pending:
                 t0 = time.time()
-                try:
-                    res = try_buy(page, p, domain, args.live)
-                except (PWError, PWTimeout) as e:
-                    res = f"skip:error inesperado ({str(e).splitlines()[0][:100]})"
+                res = attempt(p)
                 if res == "captcha":
-                    if wait_captcha_solved(page, args.headless):
-                        try:
-                            res = try_buy(page, p, domain, args.live)
-                        except (PWError, PWTimeout) as e:
-                            res = f"skip:error inesperado ({str(e).splitlines()[0][:100]})"
+                    if wait_captcha_solved(br.page, args.headless):
+                        res = attempt(p)
                     else:
                         res = "skip:captcha sin resolver"
                 print(f"[{time.strftime('%H:%M:%S')}] {p.get('name', product_key(p))}: {res} "
@@ -521,7 +584,7 @@ def main():
                 break
             if args.watch > 0:
                 time.sleep(args.watch)
-        ctx.close()
+        br.close()
 
 
 if __name__ == "__main__":
