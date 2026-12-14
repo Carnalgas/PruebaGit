@@ -30,12 +30,15 @@ La primera vez se abre un navegador: inicia sesión tú mismo (2FA incluido). La
 se guarda en `.browser_profile/` (ignorado por git); el bot **nunca ve ni guarda tu contraseña**.
 
 ## Modo carrito (`--cart`)
-Agrega tú los productos a tu carrito de Amazon y ponlos en `products.json` con su `asin`
-y `max_price`. El bot recarga el carrito y, cuando alguno llega a su precio:
-1. Saca del pedido los demás artículos sin borrarlos (desmarca su casilla o los
+Agrega tú los productos a tu carrito de Amazon o a "Guardado para más tarde" y ponlos en
+`products.json` con su `asin` y `max_price`. El bot recarga el carrito, revisa ambas
+secciones y, cuando alguno llega a su precio:
+1. Si estaba en "Guardado para más tarde", lo mueve al carrito y vuelve a verificar el precio.
+   Después saca del pedido los demás artículos sin borrarlos (desmarca su casilla o los
    "guarda para más tarde").
 2. Pasa al pago, verifica el total y compra solo los que llegaron al precio.
-3. Deja el carrito como estaba (vuelve a marcar / "mueve al carrito" lo que separó).
+3. Deja el carrito como estaba (vuelve a marcar / "mueve al carrito" lo que separó y, si no
+   compró, regresa a "Guardado para más tarde" lo que había movido).
 
 ```bash
 python bot.py --cart                  # simulación: se detiene en "Realizar pedido"

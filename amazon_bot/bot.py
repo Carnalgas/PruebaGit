@@ -469,21 +469,30 @@ def try_buy(page: Page, p: dict, domain: str, live: bool) -> str:
 # Modo carrito (--cart): vigila los productos que ya tienes en el carrito
 # ---------------------------------------------------------------------------
 CART_URL = "https://{domain}/gp/cart/view.html"
-CART_ITEM_SEL = ("#sc-active-cart div.sc-list-item[data-asin], "
-                 "#sc-active-cart div[data-itemtype='active'][data-asin]")
+ACTIVE_ROOT, SAVED_ROOT = "#sc-active-cart", "#sc-saved-cart"
+
+
+def _items_sel(root: str) -> str:
+    return f"{root} div.sc-list-item[data-asin], {root} div[data-itemtype][data-asin]"
+
+
+CART_ITEM_SEL = _items_sel(ACTIVE_ROOT)
+SAVED_ITEM_SEL = _items_sel(SAVED_ROOT)
 UNAVAILABLE_RE = re.compile(r"no disponible|agotado|no está disponible|currently unavailable|out of stock", re.I)
 
 
-def read_cart(page: Page):
-    """Lista los artículos activos del carrito con su precio, cantidad y disponibilidad."""
-    items = []
-    loc = page.locator(CART_ITEM_SEL)
+def read_cart(page: Page, saved: bool = False):
+    """Lista los artículos del carrito (o de 'Guardado para más tarde' si saved=True)
+    con su precio, cantidad y disponibilidad."""
+    items, seen = [], set()
+    loc = page.locator(SAVED_ITEM_SEL if saved else CART_ITEM_SEL)
     for i in range(loc.count()):
         el = loc.nth(i)
         try:
             asin = el.get_attribute("data-asin") or ""
-            if not asin:
+            if not asin or asin in seen:
                 continue
+            seen.add(asin)
             price = None
             dp = el.get_attribute("data-price")
             if dp:
@@ -502,7 +511,7 @@ def read_cart(page: Page):
             title = first_text_in(el, [".sc-product-title .a-truncate-full", ".sc-product-title",
                                        ".a-truncate-full"]) or asin
             items.append({"asin": asin, "price": price, "qty": qty, "available": available,
-                          "title": re.sub(r"\s+", " ", title)[:60], "el": el})
+                          "title": re.sub(r"\s+", " ", title)[:60], "saved": saved})
         except PWError:
             continue
     return items
@@ -531,6 +540,53 @@ def _settle(page: Page):
     except (PWError, PWTimeout):
         pass
     page.wait_for_timeout(1200)
+
+
+def load_all_saved(page: Page, max_clicks: int = 10):
+    """'Guardado para más tarde' a veces muestra solo una parte: pulsa 'Ver más' hasta cargar todo."""
+    for _ in range(max_clicks):
+        more = page.locator(f"{SAVED_ROOT} .sc-list-item-more a, {SAVED_ROOT} a:has-text('Ver más'), "
+                            f"{SAVED_ROOT} a:has-text('Mostrar más'), {SAVED_ROOT} input[value*='Ver más'], "
+                            f"#sc-saved-cart-load-more, {SAVED_ROOT} a:has-text('See more')")
+        try:
+            if not more.count() or not more.first.is_visible():
+                return
+            more.first.click(timeout=3000)
+            page.wait_for_timeout(1200)
+        except (PWError, PWTimeout):
+            return
+
+
+def move_to_cart(page: Page, asin: str) -> bool:
+    el = cart_item(page, asin, saved=True)
+    if el is None:
+        return False
+    btn = el.locator("input[name^='submit.move-to-cart'], input[value*='Mover al carrito'], "
+                     "input[value*='Move to cart'], [data-action='move-to-cart'] input").first
+    try:
+        if not btn.count():
+            return False
+        btn.click(timeout=5000)
+        _settle(page)
+    except (PWError, PWTimeout):
+        return False
+    return cart_item(page, asin) is not None
+
+
+def save_for_later(page: Page, asin: str) -> bool:
+    el = cart_item(page, asin)
+    if el is None:
+        return True   # ya no está en el carrito (p. ej. se compró)
+    btn = el.locator("input[name^='submit.save-for-later'], input[value*='Guardar para más tarde'], "
+                     "input[value*='Save for later'], [data-action='save-for-later'] input").first
+    try:
+        if not btn.count():
+            return False
+        btn.click(timeout=5000)
+        _settle(page)
+    except (PWError, PWTimeout):
+        return False
+    return cart_item(page, asin) is None
 
 
 def exclude_from_order(page: Page, asin: str) -> str:
@@ -578,6 +634,9 @@ def restore_cart(page: Page, domain: str, excluded):
                 if box is not None and box.count() and not box.is_checked():
                     box.check(force=True, timeout=5000)
                     _settle(page)
+            elif how == "moved":
+                if not save_for_later(page, asin):
+                    failed.append(asin)
             elif how == "saved":
                 el = cart_item(page, asin, saved=True)
                 btn = el.locator("input[name^='submit.move-to-cart'], input[value*='Mover al carrito'], "
@@ -603,17 +662,20 @@ def cart_round(page: Page, domain: str, targets: dict, state: dict, live: bool):
     if has_captcha(page):
         return "captcha", "", []
     try:
-        page.wait_for_selector(CART_ITEM_SEL + ", .sc-your-amazon-cart-is-empty", timeout=10000)
+        page.wait_for_selector(CART_ITEM_SEL + ", " + SAVED_ITEM_SEL + ", .sc-your-amazon-cart-is-empty",
+                               timeout=10000)
     except PWTimeout:
         pass
+    load_all_saved(page)
 
-    items = read_cart(page)
+    active = read_cart(page)
+    saved = read_cart(page, saved=True)
     status, ready = [], []
-    for it in items:
+    for it in active + saved:
         p = targets.get(it["asin"])
         if p is None or product_key(p) in state:
             continue
-        name = p.get("name") or it["title"]
+        name = (p.get("name") or it["title"]) + (" [guardado]" if it["saved"] else "")
         if not it["available"]:
             status.append(f"{name}: no disponible")
         elif it["price"] is None:
@@ -623,11 +685,12 @@ def cart_round(page: Page, domain: str, targets: dict, state: dict, live: bool):
         else:
             status.append(f"{name}: {it['price']:.2f} ✓ PRECIO OBJETIVO")
             ready.append(it)
+    found = {it["asin"] for it in active + saved}
     missing = [p.get("name") or a for a, p in targets.items()
-               if product_key(p) not in state and a not in {it["asin"] for it in items}]
+               if product_key(p) not in state and a not in found]
     if missing:
-        status.append("no están en el carrito: " + ", ".join(missing))
-    summary = " | ".join(status) or "ningún producto configurado en el carrito"
+        status.append("no están en el carrito ni en guardados: " + ", ".join(missing))
+    summary = " | ".join(status) or "ningún producto configurado en el carrito ni en guardados"
     if not ready:
         return "wait", summary, []
 
@@ -635,7 +698,27 @@ def cart_round(page: Page, domain: str, targets: dict, state: dict, live: bool):
     excluded = []
     ready_asins = {it["asin"] for it in ready}
     try:
-        for it in items:
+        # 1) Pasar al carrito los que estaban en 'Guardado para más tarde'.
+        for it in ready:
+            if not it["saved"]:
+                continue
+            if not move_to_cart(page, it["asin"]):
+                return f"skip:no pude mover '{it['title']}' de guardados al carrito", summary, []
+            excluded.append(("moved", it["asin"]))
+        if excluded:
+            active = read_cart(page)
+            moved_now = {it["asin"]: it for it in active}
+            for it in ready:
+                cur = moved_now.get(it["asin"])
+                if cur is None:
+                    return f"skip:'{it['title']}' no apareció en el carrito", summary, []
+                p = targets[it["asin"]]
+                if cur["price"] is not None and cur["price"] > p["max_price"]:
+                    return (f"skip:al pasarlo al carrito el precio de '{it['title']}' es "
+                            f"{cur['price']:.2f} > {p['max_price']:.2f}"), summary, []
+                it["qty"] = cur["qty"]
+        # 2) Sacar del pedido todo lo demás del carrito.
+        for it in active:
             if it["asin"] in ready_asins:
                 continue
             how = exclude_from_order(page, it["asin"])
