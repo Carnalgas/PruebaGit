@@ -46,6 +46,9 @@ python bot.py --live                  # recarga continua hasta comprar (--watch 
 python bot.py --por-producto --live   # modo anterior: abre la página de cada producto
 ```
 Si no logra separar algún artículo, no compra (para no llevarse algo que no querías).
+Si un producto llega a su precio pero la compra no se completa (falla el pago, el total
+supera el límite, etc.), el bot deja de vigilar ese producto 10 minutos y sigue con los
+demás. `--pausa MIN` cambia la duración (`--pausa 0` la desactiva).
 En pantalla solo se imprime una línea cuando cambia algo (`--verbose` para ver cada recarga).
 
 ## products.json

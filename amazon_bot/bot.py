@@ -652,8 +652,16 @@ def restore_cart(page: Page, domain: str, excluded):
         print(f"  Aviso: revisa tu carrito, no pude regresar: {', '.join(failed)}")
 
 
-def cart_round(page: Page, domain: str, targets: dict, state: dict, live: bool):
-    """Una revisión del carrito. Devuelve (resultado, resumen, asins_comprados)."""
+def cart_round(page: Page, domain: str, targets: dict, state: dict, live: bool,
+               paused: dict = None, pause_seconds: int = 600):
+    """Una revisión del carrito. Devuelve (resultado, resumen, asins_comprados).
+    Si un producto llegó a su precio pero la compra no se completó, se pone en pausa
+    `pause_seconds` segundos en `paused` (asin -> hora en que vuelve a vigilarse)."""
+    if paused is None:
+        paused = {}
+    now = time.time()
+    for a in [a for a, until in paused.items() if until <= now]:
+        del paused[a]
     url = CART_URL.format(domain=domain)
     if page.url.split("?")[0].endswith("/gp/cart/view.html"):
         page.reload(wait_until="domcontentloaded")
@@ -676,7 +684,9 @@ def cart_round(page: Page, domain: str, targets: dict, state: dict, live: bool):
         if p is None or product_key(p) in state:
             continue
         name = (p.get("name") or it["title"]) + (" [guardado]" if it["saved"] else "")
-        if not it["available"]:
+        if it["asin"] in paused:
+            status.append(f"{name}: en pausa hasta {time.strftime('%H:%M', time.localtime(paused[it['asin']]))}")
+        elif not it["available"]:
             status.append(f"{name}: no disponible")
         elif it["price"] is None:
             status.append(f"{name}: sin precio")
@@ -697,6 +707,7 @@ def cart_round(page: Page, domain: str, targets: dict, state: dict, live: bool):
     # Dejar en el pedido solo los productos que llegaron al precio.
     excluded = []
     ready_asins = {it["asin"] for it in ready}
+    completed = False
     try:
         # 1) Pasar al carrito los que estaban en 'Guardado para más tarde'.
         for it in ready:
@@ -735,8 +746,15 @@ def cart_round(page: Page, domain: str, targets: dict, state: dict, live: bool):
         extra = sum(targets[a["asin"]].get("max_extra", 0) for a in ready)
         names = ", ".join(targets[a["asin"]].get("name") or a["title"] for a in ready)
         res = finish_checkout(page, limit, extra, live, f"carrito: {names}")
+        completed = res == "bought" or res.startswith("dry-run")
         return res, summary, (list(ready_asins) if res == "bought" else [])
     finally:
+        if not completed and pause_seconds > 0:
+            until = time.time() + pause_seconds
+            for a in ready_asins:
+                paused[a] = until
+            print(f"  Compra no completada: dejo de vigilar {', '.join(targets[a].get('name') or a for a in ready_asins)} "
+                  f"hasta las {time.strftime('%H:%M', time.localtime(until))}.")
         restore_cart(page, domain, excluded)
 
 
@@ -801,6 +819,8 @@ def run_cart_mode(br, domain: str, targets: dict, state: dict, args):
           f"({len(targets)} productos configurados).")
     rounds = 0
     last_summary = None
+    paused = {}
+    pause_seconds = int(args.pausa * 60)
     while True:
         if all(product_key(p) in state for p in targets.values()):
             print("Todo comprado.")
@@ -812,7 +832,8 @@ def run_cart_mode(br, domain: str, targets: dict, state: dict, args):
         res, summary, bought = "wait", "", []
         for intento in (1, 2):
             try:
-                res, summary, bought = cart_round(br.page, domain, targets, state, args.live)
+                res, summary, bought = cart_round(br.page, domain, targets, state, args.live,
+                                                  paused, pause_seconds)
                 break
             except (PWError, PWTimeout) as e:
                 msg = str(e).splitlines()[0][:100]
@@ -855,6 +876,8 @@ def main():
     ap.add_argument("--headless", action="store_true", help="sin ventana (requiere sesión ya iniciada)")
     ap.add_argument("--cart", action="store_true",
                     help="(predeterminado) vigilar el CARRITO y 'Guardado para más tarde'")
+    ap.add_argument("--pausa", type=float, default=10, metavar="MIN",
+                    help="minutos sin vigilar un producto cuya compra no se completó (por defecto 10; 0 = sin pausa)")
     ap.add_argument("--once", action="store_true",
                     help="revisar una sola vez y salir (por defecto el modo carrito recarga hasta comprar)")
     ap.add_argument("--por-producto", dest="por_producto", action="store_true",
