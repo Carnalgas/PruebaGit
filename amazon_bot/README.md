@@ -41,8 +41,8 @@ secciones y, cuando alguno llega a su precio:
    compró, regresa a "Guardado para más tarde" lo que había movido).
 
 ```bash
-python bot.py                         # simulación: se detiene en "Realizar pedido"
-python bot.py --live --watch 0        # recarga continua y compra
+python bot.py                         # simulación: recarga hasta que algo llegue al precio y se detiene en "Realizar pedido"
+python bot.py --live                  # recarga continua hasta comprar (--watch SEG para esperar entre recargas, --once para una sola revisión)
 python bot.py --por-producto --live   # modo anterior: abre la página de cada producto
 ```
 Si no logra separar algún artículo, no compra (para no llevarse algo que no querías).

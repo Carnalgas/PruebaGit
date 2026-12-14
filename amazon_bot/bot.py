@@ -840,20 +840,23 @@ def run_cart_mode(br, domain: str, targets: dict, state: dict, args):
         for asin in bought:
             state[product_key(targets[asin])] = time.strftime("%Y-%m-%d %H:%M:%S")
             save_state(state)
-        if args.watch is None:
+        if args.once:
             return
-        if args.watch > 0:
+        if args.watch:
             time.sleep(args.watch)
+        # sin --watch: recarga de inmediato hasta comprar
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--config", default=str(HERE / "products.json"))
     ap.add_argument("--live", action="store_true", help="COMPRAR de verdad (si no, simulación)")
-    ap.add_argument("--watch", type=int, metavar="SEG", help="repetir cada SEG segundos hasta comprar todo (0 = sin espera)")
+    ap.add_argument("--watch", type=int, metavar="SEG", help="segundos entre recargas (modo carrito: 0 por defecto, recarga continua)")
     ap.add_argument("--headless", action="store_true", help="sin ventana (requiere sesión ya iniciada)")
     ap.add_argument("--cart", action="store_true",
                     help="(predeterminado) vigilar el CARRITO y 'Guardado para más tarde'")
+    ap.add_argument("--once", action="store_true",
+                    help="revisar una sola vez y salir (por defecto el modo carrito recarga hasta comprar)")
     ap.add_argument("--por-producto", dest="por_producto", action="store_true",
                     help="modo anterior: abrir la página de cada producto en lugar del carrito")
     ap.add_argument("--verbose", "-v", action="store_true",
