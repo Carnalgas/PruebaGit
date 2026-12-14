@@ -386,6 +386,33 @@ def go_to_checkout(page: Page, domain: str) -> str:
         return f"no encontré 'Proceder al pago' en el carrito ({str(e).splitlines()[0][:60]})"
 
 
+PLACE_ORDER = "input[name='placeYourOrder1'], #placeOrder, #submitOrderButtonId"
+
+
+def finish_checkout(page: Page, limit: float, max_extra: float, live: bool, label: str) -> str:
+    """Pantalla de revisión del pedido: verifica el total y, en modo real, confirma."""
+    try:
+        page.wait_for_selector(PLACE_ORDER, timeout=20000)
+    except PWTimeout:
+        return "skip:no se llegó a la pantalla final (¿dirección/pago pendiente o verificación?)"
+
+    total_txt = first_text(page, [".grand-total-price", "#subtotals-marketplace-table .grand-total-price",
+                                  "#bottomSubmitOrderButtonId-announce"])
+    total = parse_price(total_txt) if total_txt else None
+    if total is not None and total > limit * 1.0001 + max_extra:
+        return f"skip:total pedido {total:.2f} > límite {limit + max_extra:.2f}"
+
+    if not live:
+        return f"dry-run:{label}, total {total}"
+
+    page.locator(PLACE_ORDER).first.click()
+    try:
+        page.wait_for_url(re.compile(r"(thankyou|order-confirmation|/buy/thankyou)"), timeout=30000)
+    except PWTimeout:
+        return "skip:no se pudo confirmar el pedido; revisa tus pedidos en Amazon"
+    return "bought"
+
+
 def try_buy(page: Page, p: dict, domain: str, live: bool) -> str:
     """Devuelve: 'bought' | 'dry-run' | 'skip:<motivo>'."""
     name = p.get("name", product_key(p))
@@ -434,29 +461,200 @@ def try_buy(page: Page, p: dict, domain: str, live: bool) -> str:
         if err:
             return f"skip:{err}"
 
-    # Pantalla de revisión del pedido
+    return finish_checkout(page, p["max_price"] * qty, p.get("max_extra", 0), live,
+                           f"{name} listo para comprar vía {source} (precio {price:.2f})")
+
+
+# ---------------------------------------------------------------------------
+# Modo carrito (--cart): vigila los productos que ya tienes en el carrito
+# ---------------------------------------------------------------------------
+CART_URL = "https://{domain}/gp/cart/view.html"
+CART_ITEM_SEL = ("#sc-active-cart div.sc-list-item[data-asin], "
+                 "#sc-active-cart div[data-itemtype='active'][data-asin]")
+UNAVAILABLE_RE = re.compile(r"no disponible|agotado|no está disponible|currently unavailable|out of stock", re.I)
+
+
+def read_cart(page: Page):
+    """Lista los artículos activos del carrito con su precio, cantidad y disponibilidad."""
+    items = []
+    loc = page.locator(CART_ITEM_SEL)
+    for i in range(loc.count()):
+        el = loc.nth(i)
+        try:
+            asin = el.get_attribute("data-asin") or ""
+            if not asin:
+                continue
+            price = None
+            dp = el.get_attribute("data-price")
+            if dp:
+                try:
+                    price = float(dp)
+                except ValueError:
+                    price = None
+            if price is None:
+                t = first_text_in(el, [".sc-product-price", ".sc-item-price-block .a-offscreen",
+                                       ".a-price .a-offscreen", ".sc-price"])
+                price = parse_price(t) if t else None
+            qty = el.get_attribute("data-quantity")
+            qty = int(qty) if qty and qty.isdigit() else 1
+            text = el.inner_text()
+            available = el.get_attribute("data-outofstock") != "1" and not UNAVAILABLE_RE.search(text)
+            title = first_text_in(el, [".sc-product-title .a-truncate-full", ".sc-product-title",
+                                       ".a-truncate-full"]) or asin
+            items.append({"asin": asin, "price": price, "qty": qty, "available": available,
+                          "title": re.sub(r"\s+", " ", title)[:60], "el": el})
+        except PWError:
+            continue
+    return items
+
+
+def first_text_in(el, selectors):
+    for sel in selectors:
+        loc = el.locator(sel).first
+        if loc.count():
+            t = (loc.text_content() or "").strip()
+            if t:
+                return t
+    return None
+
+
+def cart_item(page: Page, asin: str, saved: bool = False):
+    root = "#sc-saved-cart" if saved else "#sc-active-cart"
+    loc = page.locator(f"{root} div[data-asin='{asin}']")
+    return loc.first if loc.count() else None
+
+
+def _settle(page: Page):
+    """Espera a que el carrito termine de actualizarse tras un clic."""
     try:
-        page.wait_for_selector("input[name='placeYourOrder1'], #placeOrder, #submitOrderButtonId",
-                               timeout=20000)
-    except PWTimeout:
-        return "skip:no se llegó a la pantalla final (¿dirección/pago pendiente o verificación?)"
+        page.wait_for_load_state("domcontentloaded", timeout=10000)
+    except (PWError, PWTimeout):
+        pass
+    page.wait_for_timeout(1200)
 
-    total_txt = first_text(page, [".grand-total-price", "#subtotals-marketplace-table .grand-total-price",
-                                  "#bottomSubmitOrderButtonId-announce"]) 
-    total = parse_price(total_txt) if total_txt else None
-    limit = p["max_price"] * qty
-    if total is not None and total > limit * 1.0001 + p.get("max_extra", 0):
-        return f"skip:total pedido {total:.2f} > límite {limit:.2f}"
 
-    if not live:
-        return f"dry-run:{name} listo para comprar vía {source} (precio {price:.2f}, total {total})"
-
-    page.locator("input[name='placeYourOrder1'], #placeOrder, #submitOrderButtonId").first.click()
+def exclude_from_order(page: Page, asin: str) -> str:
+    """Saca un artículo del pedido sin borrarlo: desmarca su casilla o lo 'guarda para más tarde'.
+    Devuelve 'checkbox', 'saved' o '' si no se pudo. Se busca por ASIN cada vez porque el
+    carrito se vuelve a dibujar después de cada cambio."""
+    el = cart_item(page, asin)
+    if el is None:
+        return ""
+    box = el.locator("input[type='checkbox']").first
     try:
-        page.wait_for_url(re.compile(r"(thankyou|order-confirmation|/buy/thankyou)"), timeout=30000)
+        if box.count():
+            if box.is_checked():
+                box.uncheck(force=True, timeout=5000)
+                _settle(page)
+            el = cart_item(page, asin)
+            box = el.locator("input[type='checkbox']").first if el else None
+            return "checkbox" if box is not None and box.count() and not box.is_checked() else ""
+        btn = el.locator("input[name^='submit.save-for-later'], input[value*='Guardar para más tarde'], "
+                         "input[value*='Save for later'], [data-action='save-for-later'] input").first
+        if btn.count():
+            btn.click(timeout=5000)
+            _settle(page)
+            return "saved" if cart_item(page, asin) is None else ""
+    except (PWError, PWTimeout):
+        pass
+    return ""
+
+
+def restore_cart(page: Page, domain: str, excluded):
+    """Deja el carrito como estaba: vuelve a marcar casillas y regresa lo guardado para más tarde."""
+    if not excluded:
+        return
+    try:
+        safe_goto(page, CART_URL.format(domain=domain))
+    except PWError:
+        print("  Aviso: no pude volver al carrito para restaurarlo.")
+        return
+    failed = []
+    for how, asin in excluded:
+        try:
+            if how == "checkbox":
+                el = cart_item(page, asin)
+                box = el.locator("input[type='checkbox']").first if el else None
+                if box is not None and box.count() and not box.is_checked():
+                    box.check(force=True, timeout=5000)
+                    _settle(page)
+            elif how == "saved":
+                el = cart_item(page, asin, saved=True)
+                btn = el.locator("input[name^='submit.move-to-cart'], input[value*='Mover al carrito'], "
+                                 "input[value*='Move to cart']").first if el else None
+                if btn is not None and btn.count():
+                    btn.click(timeout=5000)
+                    _settle(page)
+                else:
+                    failed.append(asin)
+        except (PWError, PWTimeout):
+            failed.append(asin)
+    if failed:
+        print(f"  Aviso: revisa tu carrito, no pude regresar: {', '.join(failed)}")
+
+
+def cart_round(page: Page, domain: str, targets: dict, state: dict, live: bool):
+    """Una revisión del carrito. Devuelve (resultado, resumen, asins_comprados)."""
+    url = CART_URL.format(domain=domain)
+    if page.url.split("?")[0].endswith("/gp/cart/view.html"):
+        page.reload(wait_until="domcontentloaded")
+    else:
+        safe_goto(page, url)
+    if has_captcha(page):
+        return "captcha", "", []
+    try:
+        page.wait_for_selector(CART_ITEM_SEL + ", .sc-your-amazon-cart-is-empty", timeout=10000)
     except PWTimeout:
-        return "skip:no se pudo confirmar el pedido; revisa tus pedidos en Amazon"
-    return "bought"
+        pass
+
+    items = read_cart(page)
+    status, ready = [], []
+    for it in items:
+        p = targets.get(it["asin"])
+        if p is None or product_key(p) in state:
+            continue
+        name = p.get("name") or it["title"]
+        if not it["available"]:
+            status.append(f"{name}: no disponible")
+        elif it["price"] is None:
+            status.append(f"{name}: sin precio")
+        elif it["price"] > p["max_price"]:
+            status.append(f"{name}: {it['price']:.2f} > {p['max_price']:.2f}")
+        else:
+            status.append(f"{name}: {it['price']:.2f} ✓ PRECIO OBJETIVO")
+            ready.append(it)
+    missing = [p.get("name") or a for a, p in targets.items()
+               if product_key(p) not in state and a not in {it["asin"] for it in items}]
+    if missing:
+        status.append("no están en el carrito: " + ", ".join(missing))
+    summary = " | ".join(status) or "ningún producto configurado en el carrito"
+    if not ready:
+        return "wait", summary, []
+
+    # Dejar en el pedido solo los productos que llegaron al precio.
+    excluded = []
+    ready_asins = {it["asin"] for it in ready}
+    try:
+        for it in items:
+            if it["asin"] in ready_asins:
+                continue
+            how = exclude_from_order(page, it["asin"])
+            if not how:
+                return f"skip:no pude separar '{it['title']}' del pedido; no compro para no llevármelo", summary, []
+            excluded.append((how, it["asin"]))
+        if excluded:
+            page.reload(wait_until="domcontentloaded")
+
+        err = go_to_checkout(page, domain)
+        if err:
+            return f"skip:{err}", summary, []
+        limit = sum(targets[a["asin"]]["max_price"] * a["qty"] for a in ready)
+        extra = sum(targets[a["asin"]].get("max_extra", 0) for a in ready)
+        names = ", ".join(targets[a["asin"]].get("name") or a["title"] for a in ready)
+        res = finish_checkout(page, limit, extra, live, f"carrito: {names}")
+        return res, summary, (list(ready_asins) if res == "bought" else [])
+    finally:
+        restore_cart(page, domain, excluded)
 
 
 RECYCLE_EVERY = 50   # rondas entre cambios de pestaña
@@ -514,12 +712,64 @@ class BrowserSession:
             pass
 
 
+def run_cart_mode(br, domain: str, targets: dict, state: dict, args):
+    """Recarga el carrito hasta que algún producto llegue a su precio y lo compra."""
+    print("Modo carrito: vigilando tu carrito de Amazon.")
+    rounds = 0
+    last_summary = None
+    while True:
+        if all(product_key(p) in state for p in targets.values()):
+            print("Todo comprado.")
+            return
+        rounds += 1
+        if rounds % RECYCLE_EVERY == 0:
+            br.recycle()
+        t0 = time.time()
+        res, summary, bought = "wait", "", []
+        for intento in (1, 2):
+            try:
+                res, summary, bought = cart_round(br.page, domain, targets, state, args.live)
+                break
+            except (PWError, PWTimeout) as e:
+                msg = str(e).splitlines()[0][:100]
+                if intento == 1 and br.is_broken(e):
+                    print(f"  El navegador falló ({msg}); abro una pestaña nueva y reintento.")
+                    br.recover()
+                    continue
+                res = f"skip:error inesperado ({msg})"
+        if res == "captcha":
+            if wait_captcha_solved(br.page, args.headless):
+                continue
+            res = "skip:captcha sin resolver"
+        stamp = time.strftime('%H:%M:%S')
+        if res == "wait":
+            # No repetir la misma línea en cada recarga: solo cuando algo cambia (o con --verbose).
+            if summary != last_summary or args.verbose:
+                print(f"[{stamp}] {summary} ({time.time() - t0:.1f} s)")
+            last_summary = summary
+        else:
+            print(f"[{stamp}] {summary}\n[{stamp}] → {res} ({time.time() - t0:.1f} s)")
+            last_summary = None
+        if res.startswith("dry-run"):
+            print("Simulación completa: el bot llegó hasta 'Realizar pedido'. Usa --live para comprar.")
+            return
+        for asin in bought:
+            state[product_key(targets[asin])] = time.strftime("%Y-%m-%d %H:%M:%S")
+            save_state(state)
+        if args.watch is None:
+            return
+        if args.watch > 0:
+            time.sleep(args.watch)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--config", default=str(HERE / "products.json"))
     ap.add_argument("--live", action="store_true", help="COMPRAR de verdad (si no, simulación)")
     ap.add_argument("--watch", type=int, metavar="SEG", help="repetir cada SEG segundos hasta comprar todo (0 = sin espera)")
     ap.add_argument("--headless", action="store_true", help="sin ventana (requiere sesión ya iniciada)")
+    ap.add_argument("--cart", action="store_true",
+                    help="vigilar el CARRITO: recargarlo hasta que un producto llegue a su max_price y comprarlo")
     ap.add_argument("--verbose", "-v", action="store_true",
                     help="mostrar cada oferta del panel 'opciones de compra' y por qué se acepta o rechaza")
     args = ap.parse_args()
@@ -533,7 +783,13 @@ def main():
     for p in products:
         if "max_price" not in p or not (p.get("url") or p.get("asin")):
             sys.exit(f"Producto inválido (necesita url/asin y max_price): {p}")
-
+    targets = {}
+    if args.cart:
+        for p in products:
+            asin = product_asin(p)
+            if not asin:
+                sys.exit(f"En modo --cart cada producto necesita 'asin' (o una url con /dp/ASIN): {p}")
+            targets[asin] = p
 
     state = load_state()
     if args.live:
@@ -557,6 +813,11 @@ def main():
                         br.recover()
                         continue
                     return f"skip:error inesperado ({msg})"
+
+        if args.cart:
+            run_cart_mode(br, domain, targets, state, args)
+            br.close()
+            return
 
         rounds = 0
         while True:
