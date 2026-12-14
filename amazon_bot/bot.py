@@ -797,7 +797,8 @@ class BrowserSession:
 
 def run_cart_mode(br, domain: str, targets: dict, state: dict, args):
     """Recarga el carrito hasta que algún producto llegue a su precio y lo compra."""
-    print("Modo carrito: vigilando tu carrito de Amazon.")
+    print("Modo carrito: vigilando tu carrito y 'Guardado para más tarde' "
+          f"({len(targets)} productos configurados).")
     rounds = 0
     last_summary = None
     while True:
@@ -852,7 +853,9 @@ def main():
     ap.add_argument("--watch", type=int, metavar="SEG", help="repetir cada SEG segundos hasta comprar todo (0 = sin espera)")
     ap.add_argument("--headless", action="store_true", help="sin ventana (requiere sesión ya iniciada)")
     ap.add_argument("--cart", action="store_true",
-                    help="vigilar el CARRITO: recargarlo hasta que un producto llegue a su max_price y comprarlo")
+                    help="(predeterminado) vigilar el CARRITO y 'Guardado para más tarde'")
+    ap.add_argument("--por-producto", dest="por_producto", action="store_true",
+                    help="modo anterior: abrir la página de cada producto en lugar del carrito")
     ap.add_argument("--verbose", "-v", action="store_true",
                     help="mostrar cada oferta del panel 'opciones de compra' y por qué se acepta o rechaza")
     args = ap.parse_args()
@@ -866,6 +869,7 @@ def main():
     for p in products:
         if "max_price" not in p or not (p.get("url") or p.get("asin")):
             sys.exit(f"Producto inválido (necesita url/asin y max_price): {p}")
+    args.cart = not args.por_producto
     targets = {}
     if args.cart:
         for p in products:
@@ -902,6 +906,7 @@ def main():
             br.close()
             return
 
+        print("Modo por producto: abriendo la página de cada producto.")
         rounds = 0
         while True:
             pending = [p for p in products if product_key(p) not in state]

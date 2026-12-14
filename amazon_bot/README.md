@@ -29,7 +29,7 @@ python bot.py --verbose           # muestra cada oferta de 'opciones de compra' 
 La primera vez se abre un navegador: inicia sesión tú mismo (2FA incluido). La sesión
 se guarda en `.browser_profile/` (ignorado por git); el bot **nunca ve ni guarda tu contraseña**.
 
-## Modo carrito (`--cart`)
+## Modo carrito (predeterminado)
 Agrega tú los productos a tu carrito de Amazon o a "Guardado para más tarde" y ponlos en
 `products.json` con su `asin` y `max_price`. El bot recarga el carrito, revisa ambas
 secciones y, cuando alguno llega a su precio:
@@ -41,8 +41,9 @@ secciones y, cuando alguno llega a su precio:
    compró, regresa a "Guardado para más tarde" lo que había movido).
 
 ```bash
-python bot.py --cart                  # simulación: se detiene en "Realizar pedido"
-python bot.py --cart --live --watch 0 # recarga continua y compra
+python bot.py                         # simulación: se detiene en "Realizar pedido"
+python bot.py --live --watch 0        # recarga continua y compra
+python bot.py --por-producto --live   # modo anterior: abre la página de cada producto
 ```
 Si no logra separar algún artículo, no compra (para no llevarse algo que no querías).
 En pantalla solo se imprime una línea cuando cambia algo (`--verbose` para ver cada recarga).
